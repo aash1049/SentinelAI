@@ -1,0 +1,24 @@
+logging {
+  level = "info"
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+local.file_match "sentinelai_logs" {
+  path_targets = [
+    {
+      __path__ = "/var/log/sentinelai/*.log",
+      job      = "sentinelai",
+      service  = "sample-app",
+    },
+  ]
+}
+
+loki.source.file "sentinelai_logs" {
+  targets    = local.file_match.sentinelai_logs.targets
+  forward_to = [loki.write.default.receiver]
+}
