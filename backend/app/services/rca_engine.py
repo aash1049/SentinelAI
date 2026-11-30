@@ -1,4 +1,5 @@
 
+import logging
 import re
 import math
 from datetime import datetime, timedelta, timezone
@@ -7,7 +8,10 @@ from pathlib import Path
 import requests
 
 from app.models.incident import Incident
+from app.services.github_service import collect_github_changes
 
+
+logger = logging.getLogger("sentinelai")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 LOG_FILE = PROJECT_ROOT / "logs" / "sample-app.log"
@@ -311,6 +315,227 @@ def collect_relevant_logs(
         }
 
 
+def _collect_github_evidence(incident_time) -> dict:
+    """Safely collect read-only GitHub commit evidence for the incident."""
+    try:
+        return collect_github_changes(incident_time=incident_time)
+    except Exception:
+        logger.warning("Unexpected error while collecting GitHub evidence for RCA")
+        return {
+            "available": False,
+            "enabled": False,
+            "configured": False,
+            "repository": None,
+            "branch": None,
+            "reason": "unexpected_error",
+            "message": "GitHub change correlation failed unexpectedly.",
+            "incident_window": None,
+            "limits": None,
+            "commits": [],
+            "commit_count": 0,
+            "correlated_commit_count": 0,
+            "commits_truncated": False,
+            "changed_files": [],
+        }
+
+
+def _format_commit_timing(minutes_before) -> str:
+    """Describe commit timing relative to the incident timestamp."""
+    if minutes_before is None:
+        return "at an unknown time relative to the incident"
+    if minutes_before >= 0:
+        return f"{minutes_before:.2f} minutes before the incident"
+    return (
+        f"{abs(minutes_before):.2f} minutes after the incident timestamp "
+        "(within the observation buffer)"
+    )
+
+
+def summarize_github_correlation(github_changes: dict) -> dict:
+    """Summarize commit time proximity and changed-file metadata without claiming causality."""
+    available = bool(github_changes.get("available"))
+    repository = github_changes.get("repository")
+    branch = github_changes.get("branch")
+    reason = github_changes.get("reason")
+    commits = github_changes.get("commits") or []
+    commit_count = int(github_changes.get("commit_count", len(commits)) or 0)
+    correlated_count = int(github_changes.get("correlated_commit_count", 0) or 0)
+
+    if not available:
+        fallback_message = (
+            github_changes.get("message")
+            or "GitHub commit correlation was unavailable."
+        )
+        return {
+            "available": False,
+            "repository": repository,
+            "branch": branch,
+            "reason": reason,
+            "commit_count": 0,
+            "correlated_commit_count": 0,
+            "recent_commits": [],
+            "relevant_changed_files": [],
+            "time_proximity_summary": (
+                f"GitHub change correlation was unavailable ({fallback_message})."
+            ),
+            "time_proximity_notes": [],
+            "recommendations": [],
+        }
+
+    if not commits:
+        return {
+            "available": True,
+            "repository": repository,
+            "branch": branch,
+            "reason": reason,
+            "commit_count": 0,
+            "correlated_commit_count": 0,
+            "recent_commits": [],
+            "relevant_changed_files": [],
+            "time_proximity_summary": (
+                "No recent GitHub commits were found within the configured "
+                "incident lookback window."
+            ),
+            "time_proximity_notes": [],
+            "recommendations": [],
+        }
+
+    correlated_commits = [
+        commit for commit in commits
+        if commit.get("correlation_proximity") in {"high", "medium"}
+    ]
+    prioritized_commits = correlated_commits if correlated_commits else commits
+
+    file_summary_map: dict[str, dict] = {}
+    recent_commits = []
+
+    for commit in commits:
+        short_sha = commit.get("short_sha") or str(commit.get("sha", ""))[:7]
+        commit_files = commit.get("files") or []
+        file_names = []
+
+        for file_entry in commit_files:
+            filename = file_entry.get("filename")
+            if not filename:
+                continue
+            file_names.append(filename)
+
+            if filename not in file_summary_map:
+                file_summary_map[filename] = {
+                    "filename": filename,
+                    "status": file_entry.get("status", "unknown"),
+                    "additions": int(file_entry.get("additions", 0) or 0),
+                    "deletions": int(file_entry.get("deletions", 0) or 0),
+                    "changes": int(file_entry.get("changes", 0) or 0),
+                    "touch_count": 1,
+                    "commits": [short_sha] if short_sha else [],
+                }
+            else:
+                entry = file_summary_map[filename]
+                entry["additions"] += int(file_entry.get("additions", 0) or 0)
+                entry["deletions"] += int(file_entry.get("deletions", 0) or 0)
+                entry["changes"] += int(file_entry.get("changes", 0) or 0)
+                entry["touch_count"] += 1
+                if short_sha and short_sha not in entry["commits"]:
+                    entry["commits"].append(short_sha)
+
+        recent_commits.append(
+            {
+                "sha": commit.get("sha", ""),
+                "short_sha": short_sha,
+                "message": commit.get("message", ""),
+                "author": commit.get("author"),
+                "committed_at": commit.get("committed_at"),
+                "minutes_before_incident": commit.get("minutes_before_incident"),
+                "correlation_proximity": commit.get("correlation_proximity", "unknown"),
+                "html_url": commit.get("html_url"),
+                "files_changed_count": int(commit.get("files_changed_count", len(commit_files)) or 0),
+                "changed_files": file_names,
+            }
+        )
+
+    time_proximity_notes = []
+    for commit in prioritized_commits[:5]:
+        short_sha = commit.get("short_sha") or str(commit.get("sha", ""))[:7]
+        proximity = commit.get("correlation_proximity", "unknown")
+        timing_desc = _format_commit_timing(commit.get("minutes_before_incident"))
+        file_count = int(
+            commit.get("files_changed_count", len(commit.get("files") or [])) or 0
+        )
+        time_proximity_notes.append(
+            f"Commit {short_sha} occurred {timing_desc} ({proximity} time proximity) "
+            f"and modified {file_count} file(s); timing alone does not confirm causality."
+        )
+
+    if correlated_commits:
+        high_count = sum(
+            1 for c in correlated_commits if c.get("correlation_proximity") == "high"
+        )
+        medium_count = sum(
+            1 for c in correlated_commits if c.get("correlation_proximity") == "medium"
+        )
+        proximity_parts = []
+        if high_count:
+            proximity_parts.append(f"{high_count} high-proximity (<= 30m)")
+        if medium_count:
+            proximity_parts.append(f"{medium_count} medium-proximity (30m-120m)")
+        proximity_label = " and ".join(proximity_parts)
+
+        time_proximity_summary = (
+            f"GitHub history shows {len(correlated_commits)} recent commit(s) "
+            f"({proximity_label}) near the incident timestamp. "
+            "These changes may be relevant context, though time proximity alone "
+            "does not confirm that any commit caused the incident."
+        )
+    else:
+        time_proximity_summary = (
+            f"GitHub history shows {commit_count} commit(s) earlier in the "
+            "lookback window with low time proximity (> 120 minutes before the "
+            "incident); included as historical context without implying causality."
+        )
+
+    github_recommendations = []
+    if correlated_commits:
+        for commit in correlated_commits[:2]:
+            short_sha = commit.get("short_sha") or str(commit.get("sha", ""))[:7]
+            timing_desc = _format_commit_timing(commit.get("minutes_before_incident"))
+            file_names = [
+                f.get("filename")
+                for f in (commit.get("files") or [])
+                if f.get("filename")
+            ]
+            if file_names:
+                displayed_files = ", ".join(file_names[:3])
+                if len(file_names) > 3:
+                    displayed_files += f" (+{len(file_names) - 3} more)"
+                files_clause = f" touching {displayed_files}"
+            else:
+                files_clause = ""
+            github_recommendations.append(
+                f"Review commit {short_sha} ({timing_desc}){files_clause} "
+                "to assess whether it contributed to the incident."
+            )
+    else:
+        github_recommendations.append(
+            "Review earlier repository commits in the lookback window only if "
+            "logs or metrics implicate the modified files."
+        )
+
+    return {
+        "available": True,
+        "repository": repository,
+        "branch": branch,
+        "reason": reason,
+        "commit_count": commit_count,
+        "correlated_commit_count": correlated_count,
+        "recent_commits": recent_commits,
+        "relevant_changed_files": list(file_summary_map.values()),
+        "time_proximity_summary": time_proximity_summary,
+        "time_proximity_notes": time_proximity_notes,
+        "recommendations": github_recommendations,
+    }
+
+
 def generate_rca(incident: Incident):
     """Generate a time-correlated, evidence-based RCA report."""
 
@@ -324,6 +549,9 @@ def generate_rca(incident: Incident):
         incident_time=incident_time,
         window_minutes=5,
     )
+
+    github_changes = _collect_github_evidence(incident_time)
+    github_correlation = summarize_github_correlation(github_changes)
 
     matched_logs = logs["matched_logs"]
 
@@ -501,6 +729,12 @@ def generate_rca(incident: Incident):
             "Collect additional evidence before concluding the cause.",
         ]
 
+    corroboration = f"{corroboration} {github_correlation['time_proximity_summary']}"
+
+    for item in github_correlation["recommendations"]:
+        if item not in recommendations:
+            recommendations.append(item)
+
     evidence = {
         "incident": {
             "id": incident.id,
@@ -515,6 +749,8 @@ def generate_rca(incident: Incident):
         },
         "prometheus_metrics": metrics,
         "log_analysis": logs,
+        "github_analysis": github_changes,
+        "github_correlation": github_correlation,
         "affected_endpoints": affected_endpoints,
         "exception_type": likely_exception,
         "matching_log_events": matching_log_events,
